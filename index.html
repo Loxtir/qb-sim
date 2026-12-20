@@ -1,0 +1,1800 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket IQ - endless QB reads</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0f0d; }
+  canvas { display: block; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ================= utilities =================
+const rand = (a = 0, b = 1) => a + Math.random() * (b - a);
+function randn() {
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+const choice = (a) => a[(Math.random() * a.length) | 0];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const CX = 26.665;
+const FONT = "'Segoe UI', system-ui, sans-serif";
+
+// ================= canvas & view =================
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0;
+let crowd = [];
+let camY = 0;
+
+// angled broadcast camera: ground-plane perspective projection
+let focal = 600;    // px focal length
+let camDist = 30;   // yards from the camera's ground point to the LOS
+let horizon = 0;    // screen y of the horizon line
+let perspC = 1;     // vertical perspective constant
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth;
+  H = window.innerHeight;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.width = W + 'px';
+  cv.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  camDist = 30;
+  focal = W * 0.8 * camDist / 53.33;
+  const dNear = camDist - 14;
+  const dFar = camDist + 30;
+  const yNear = H - 24;
+  const yFar = 64;
+  perspC = (yNear - yFar) / (1 / dNear - 1 / dFar);
+  horizon = yNear - perspC / dNear;
+
+  makeCrowd();
+}
+
+function project(x, y) {
+  const d = Math.max(4, y - camY + camDist);
+  const s = focal / d;
+  return { x: W / 2 + (x - CX) * s, y: horizon + perspC / d, s };
+}
+
+function screenToWorld(mx, my) {
+  if (my <= horizon + 1) return null;
+  const d = perspC / (my - horizon);
+  return { x: CX + (mx - W / 2) * d / focal, y: d - camDist + camY, d };
+}
+
+function makeCrowd() {
+  crowd = [];
+  for (let i = 0; i < 2000; i++) {
+    const x = rand(-14, 68);
+    const y = rand(-30, 120);
+    crowd.push({ x, y, c: choice(['#343a44', '#46393a', '#39463c', '#4c515c', '#2b3038', '#5a4c3e']) });
+  }
+}
+
+function quad(x0, y0, x1, y1, fill) {
+  const a = project(x0, y0), b = project(x1, y0), c = project(x1, y1), e = project(x0, y1);
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.lineTo(c.x, c.y);
+  ctx.lineTo(e.x, e.y);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// ================= routes =================
+// waypoints: [lateral, vertical]. lateral positive = toward the middle of the field.
+const ROUTES = {
+  go:       { wps: [[0, 24]], cont: true },
+  post:     { wps: [[0, 9], [7, 20]], cont: true },
+  corner:   { wps: [[0, 9], [-7, 18]], cont: true },
+  out:      { wps: [[0, 7], [-7, 8]] },
+  dig:      { wps: [[0, 11], [9, 12]] },
+  curl:     { wps: [[0, 11], [0, 8]] },
+  comeback: { wps: [[0, 13], [-3, 10]] },
+  hitch:    { wps: [[0, 6], [0, 4]] },
+  flat:     { wps: [[-1, 1], [-6, 3]] },
+  drag:     { wps: [[2, 2], [11, 4]], cont: true },
+  mesh:     { wps: [[2, 3], [9, 3]], cont: true },
+  cross:    { wps: [[0, 5], [13, 10]], cont: true },
+  wheel:    { wps: [[-2, 2], [-3, 11], [0, 20]], cont: true },
+  slant:    { wps: [[0, 3], [6, 7]] },
+  stick:    { wps: [[0, 4], [1, 6]] },
+};
+
+const CONCEPTS = [
+  { name: 'Mesh',       routes: ['drag', 'curl', 'mesh', 'dig'] },
+  { name: 'Verticals',  routes: ['go', 'post', 'go', 'corner'] },
+  { name: 'Flood',      routes: ['go', 'corner', 'flat', 'curl'] },
+  { name: 'Smash',      routes: ['post', 'corner', 'hitch', 'out'] },
+  { name: 'Dagger',     routes: ['go', 'dig', 'post', 'curl'] },
+  { name: 'Curl-Flat',  routes: ['curl', 'flat', 'curl', 'flat'] },
+  { name: 'Stick',      routes: ['go', 'stick', 'flat', 'hitch'] },
+  { name: 'Post-Wheel', routes: ['post', 'curl', 'flat', 'wheel'] },
+  { name: 'Crossers',   routes: ['cross', 'drag', 'cross', 'post'] },
+  { name: 'Yankee',     routes: ['go', 'curl', 'dig', 'post'] },
+];
+
+const FORMATIONS = {
+  doubles: [{ x: 8, num: 88 }, { x: 17, num: 11 }, { x: 36, num: 80 }, { x: 45, num: 10 }],
+  trips:   [{ x: 8, num: 88 }, { x: 30, num: 80 }, { x: 38, num: 11 }, { x: 46, num: 10 }],
+};
+
+// route-vs-coverage IQ: how much a route family helps against each coverage family
+const COV_FAMILY = {
+  c0: 'man0', c1: 'man', c1b: 'man', c2m: 'man',
+  c2: 'zone2', t2: 'tampa', c3: 'zone3', c4: 'zone4', c6: 'zone2',
+};
+const ROUTE_CAT = {
+  slant: 'quickIn', mesh: 'quickIn', drag: 'quickIn', stick: 'quickIn',
+  cross: 'cross', dig: 'cross',
+  go: 'vertical', post: 'vertical',
+  corner: 'outside', wheel: 'outside', out: 'outside', flat: 'outside',
+  curl: 'under', hitch: 'under', comeback: 'under',
+};
+const MATCHUP = {
+  man0:  { quickIn: 2.5, cross: 1.0, vertical: -1.5, outside: -1.0, under: -1.5 },
+  man:   { quickIn: 2.0, cross: 2.0, vertical: 0.5,  outside: -0.5, under: -1.0 },
+  zone2: { quickIn: 0.0, cross: 0.5, vertical: 0.5,  outside: 2.0,  under: 1.0 },
+  tampa: { quickIn: 0.5, cross: 0.0, vertical: -0.5, outside: 1.5,  under: 1.0 },
+  zone3: { quickIn: 0.5, cross: 0.5, vertical: 1.5,  outside: 1.5,  under: 0.5 },
+  zone4: { quickIn: 1.0, cross: 1.5, vertical: -1.5, outside: 0.0,  under: 2.0 },
+};
+
+function matchupScore(covId, routeName) {
+  const fam = COV_FAMILY[covId] || 'man';
+  const cat = ROUTE_CAT[routeName] || 'vertical';
+  return MATCHUP[fam][cat];
+}
+
+const COVERAGES = [
+  { id: 'c1',  name: 'Cover 1 (Man Free)', w: 18 },
+  { id: 'c2',  name: 'Cover 2 (Zone)',     w: 15 },
+  { id: 'c3',  name: 'Cover 3',            w: 17 },
+  { id: 'c4',  name: 'Cover 4 (Quarters)', w: 10 },
+  { id: 'c2m', name: 'Cover 2 Man',        w: 10 },
+  { id: 't2',  name: 'Tampa 2',            w: 8 },
+  { id: 'c0',  name: 'Cover 0 (All Out)',  w: 7 },
+  { id: 'c1b', name: 'Cover 1 Blitz',      w: 13 },
+  { id: 'c2b', name: 'Cover 2 Blitz',      w: 7 },
+  { id: 'c3b', name: 'Cover 3 Blitz',      w: 9 },
+  { id: 'c6',  name: 'Cover 6',            w: 8 },
+];
+
+function weighted(arr) {
+  const tot = arr.reduce((s, o) => s + o.w, 0);
+  let r = Math.random() * tot;
+  for (const o of arr) { r -= o.w; if (r <= 0) return o; }
+  return arr[arr.length - 1];
+}
+
+// ================= game state =================
+const G = {
+  state: 'PRE', play: null, plays: 0, total: 0,
+  drive: { down: 1, distance: 10, yardline: 65 },
+};
+
+function rating() {
+  if (!G.plays) return 0;
+  return 158.3 * (G.total / G.plays) / 200;
+}
+
+function fieldPosLabel(gl) {
+  return gl <= 50 ? 'OPP ' + Math.round(gl) : 'OWN ' + Math.round(100 - gl);
+}
+
+function shortDown(d) {
+  const names = ['', '1ST', '2ND', '3RD', '4TH'];
+  return names[d.down] + ' & ' + (d.yardline <= d.distance ? 'GOAL' : Math.round(d.distance));
+}
+
+// ================= entities =================
+function makeRec(spec, routeName, idx, yardline) {
+  const towardMiddle = spec.x < CX ? 1 : -1;
+  const r = ROUTES[routeName];
+  const maxVer = Math.max(...r.wps.map(w => w[1]));
+  const limit = Math.max(3, yardline - 1);
+  const k = maxVer > limit ? limit / maxVer : 1;
+  return {
+    idx, num: spec.num, startX: spec.x, x: spec.x, y: 0, route: routeName,
+    wps: r.wps.map(([lat, ver]) => ({ x: clamp(spec.x + lat * towardMiddle, 1.5, 51.8), y: ver * k })),
+    wp: 0, cont: k < 1 ? false : !!r.cont, dirX: 0, dirY: 1, vx: 0, vy: 0,
+    speed: rand(9.0, 9.5), tracking: false, trackingPoint: null,
+  };
+}
+
+function makeDefenders() {
+  const names = [
+    ['CB', 'CB-L'], ['CB', 'CB-R'], ['S', 'FS'], ['S', 'SS'],
+    ['LB', 'MLB'], ['LB', 'WLB'], ['LB', 'SLB'],
+    ['DL', 'DE-L'], ['DL', 'DT-L'], ['DL', 'DT-R'], ['DL', 'DE-R'],
+  ];
+  return names.map(([role, tag], i) => ({
+    idx: i, role, tag, x: 0, y: 0, x0: 0, vx: 0, vy: 0,
+    speed: 8.7, assignment: null,
+  }));
+}
+
+function applyCoverage(cov, recs, defs, yardline) {
+  const sd = {};
+  defs.forEach(d => sd[d.tag] = d);
+  const rs = [...recs].sort((a, b) => a.x - b.x);
+  const maxY = Math.max(2, yardline - 1);
+
+  const man = (tag, rec, lev, press) => {
+    const d = sd[tag];
+    d.assignment = { type: 'man', rec, lev };
+    d.x = rec.x + rand(-1.2, 1.2);
+    d.y = press;
+  };
+  const zone = (tag, x, y) => {
+    const d = sd[tag];
+    y = Math.min(y, maxY);
+    d.assignment = { type: 'zone', lm: { x, y } };
+    d.x = x + rand(-1, 1);
+    const preY = d.role === 'CB' ? 6 : d.role === 'S' ? Math.max(10, y - 2) : Math.min(y, 5);
+    d.y = Math.min(preY, maxY);
+  };
+  const rush = (tag) => { sd[tag].assignment = { type: 'rush' }; };
+
+  switch (cov.id) {
+    case 'c0':
+      man('CB-L', rs[0], 'over', 1.5);
+      man('CB-R', rs[3], 'over', 1.5);
+      man('SS', rs[1], 'over', 3);
+      man('MLB', rs[2], 'under', 3);
+      zone('FS', CX, 7);
+      rush('WLB'); rush('SLB');
+      break;
+    case 'c1':
+      man('CB-L', rs[0], 'over', 4);
+      man('CB-R', rs[3], 'over', 4);
+      man('SS', rs[1], 'over', 5);
+      man('MLB', rs[2], 'under', 4);
+      zone('FS', CX, 20);
+      zone('SLB', CX, 8);
+      rush('WLB');
+      break;
+    case 'c1b':
+      man('CB-L', rs[0], 'over', 3);
+      man('CB-R', rs[3], 'over', 3);
+      man('SS', rs[1], 'over', 4);
+      man('MLB', rs[2], 'under', 4);
+      zone('FS', CX, 20);
+      rush('WLB'); rush('SLB');
+      break;
+    case 'c2':
+      zone('CB-L', 5, 4); zone('CB-R', 48.3, 4);
+      zone('FS', 16.5, 19); zone('SS', 36.8, 19);
+      zone('MLB', CX, 11); zone('WLB', 14, 10); zone('SLB', 39, 10);
+      break;
+    case 'c3':
+      zone('CB-L', 12, 20); zone('CB-R', 41, 20); zone('FS', CX, 22);
+      zone('SS', 47, 6); zone('SLB', 35, 9); zone('WLB', 18, 9); zone('MLB', CX, 11);
+      break;
+    case 'c4':
+      zone('CB-L', 10, 17); zone('CB-R', 43, 17);
+      zone('FS', 21, 17); zone('SS', 32, 17);
+      zone('MLB', CX, 10); zone('WLB', 14, 9); zone('SLB', 39, 9);
+      break;
+    case 'c2m':
+      man('CB-L', rs[0], 'over', 2);
+      man('CB-R', rs[3], 'over', 2);
+      man('MLB', rs[1], 'under', 3);
+      man('WLB', rs[2], 'under', 3);
+      zone('FS', 16.5, 19); zone('SS', 36.8, 19);
+      rush('SLB');
+      break;
+    case 't2':
+      zone('CB-L', 5, 4); zone('CB-R', 48.3, 4);
+      zone('FS', 16.5, 19); zone('SS', 36.8, 19);
+      zone('MLB', CX, 21); zone('WLB', 16, 9); zone('SLB', 37, 9);
+      break;
+    case 'c2b':
+      zone('CB-L', 5, 4); zone('CB-R', 48.3, 4);
+      zone('FS', 16.5, 19); zone('SS', 36.8, 19);
+      zone('SLB', CX, 8);
+      rush('MLB'); rush('WLB');
+      break;
+    case 'c3b':
+      zone('CB-L', 12, 20); zone('CB-R', 41, 20); zone('FS', CX, 22);
+      zone('WLB', 18, 9); zone('MLB', CX, 11); zone('SLB', 35, 9);
+      rush('SS');
+      break;
+    case 'c6':
+      // Cover 2 to the left, Cover 4 to the right
+      zone('CB-L', 5, 4);
+      zone('FS', 16.5, 19);
+      zone('CB-R', 43, 17);
+      zone('SS', 32, 17);
+      zone('MLB', CX, 11); zone('WLB', 16, 9); zone('SLB', 39, 9);
+      break;
+  }
+
+  ['DE-L', 'DT-L', 'DT-R', 'DE-R'].forEach(rush);
+
+  const rushers = defs.filter(d => d.assignment.type === 'rush');
+  const dlRush = rushers.filter(d => d.role === 'DL');
+  const lbRush = rushers.filter(d => d.role !== 'DL');
+  dlRush.forEach((d, i) => {
+    d.x = CX + (i - (dlRush.length - 1) / 2) * 2.8 + rand(-0.3, 0.3);
+    d.y = rand(-0.5, 1.2);
+    d.x0 = d.x;
+  });
+  // blitzers mug the interior gaps
+  lbRush.forEach((d, i) => {
+    const side = i % 2 === 0 ? -1 : 1;
+    d.x = CX + side * (2.2 + Math.floor(i / 2) * 2.6) + rand(-0.3, 0.3);
+    d.y = rand(0.8, 2.0);
+    d.x0 = d.x;
+  });
+  const base = 3.6 - (rushers.length - 4) * 0.5;
+  rushers.forEach(d => {
+    const extra = d.role !== 'DL' ? -0.25 : 0;
+    d.assignment.win = Math.max(1.1, base + extra + rand(-0.45, 0.45));
+  });
+
+  defs.forEach(d => {
+    d.speed = (d.role === 'DL' ? 8.6 : d.role === 'LB' ? 8.5 : 9.0) + rand(-0.2, 0.2);
+  });
+
+  // disguised shell: safeties line up lying about the coverage
+  let disguised = false;
+  if (Math.random() < 0.35) {
+    const fs = sd['FS'], ss = sd['SS'];
+    const deep = (fs.y >= 12 ? 1 : 0) + (ss.y >= 12 ? 1 : 0);
+    if (deep >= 2) {
+      fs.x = CX + rand(-3, 3);
+      fs.y = Math.min(Math.max(fs.y, 16), maxY);
+      ss.x = rand(8, 18);
+      ss.y = Math.min(rand(4, 7), maxY);
+    } else {
+      fs.x = rand(12, 20);
+      fs.y = Math.min(Math.max(fs.y, 16), maxY);
+      ss.x = rand(33, 41);
+      ss.y = Math.min(Math.max(ss.y, 16), maxY);
+    }
+    disguised = true;
+  }
+  return disguised;
+}
+
+function hasAnswer(p) {
+  return p.concept.routes.some(rn => matchupScore(p.cov.id, rn) >= 1.0);
+}
+
+function pickConcept(cov, moneyDown) {
+  if (!moneyDown) return choice(CONCEPTS);
+  // on 3rd/4th, lean toward concepts that have an answer for this coverage
+  const pool = CONCEPTS.map(c => {
+    let sum = 0;
+    for (const rn of c.routes) sum += Math.max(0, matchupScore(cov.id, rn));
+    return { c, w: 1 + sum * 1.5 };
+  });
+  const tot = pool.reduce((s, o) => s + o.w, 0);
+  let r = Math.random() * tot;
+  for (const o of pool) { r -= o.w; if (r <= 0) return o.c; }
+  return pool[pool.length - 1].c;
+}
+
+function newPlay() {
+  const cov = weighted(COVERAGES);
+  const qb = { x: CX, y: -7, vx: 0, vy: 0 };
+  camY = 0;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const formation = choice(Object.keys(FORMATIONS));
+    const concept = pickConcept(cov, G.drive.down >= 3);
+    const recs = FORMATIONS[formation].map((s, i) => makeRec(s, concept.routes[i], i, G.drive.yardline));
+    const defs = makeDefenders();
+    const disguised = applyCoverage(cov, recs, defs, G.drive.yardline);
+    G.play = {
+      yardline: G.drive.yardline, firstDownY: G.drive.distance,
+      carrier: null, catchY: 0, catchOpen: 0, disguised, motion: null,
+      formation, concept, cov, recs, defs, qb,
+      rb: { x: CX, y: -4.6 },
+      ol: [-5, -2.5, 0, 2.5, 5].map(o => ({ x: CX + o, y: -2 })),
+      time: 0, ball: null, result: null, history: [],
+    };
+    if (G.drive.down < 3 || (evalWinning(G.play) && hasAnswer(G.play))) break;
+  }
+  G.play.initial = clonePlay(G.play);
+  G.state = 'PRE';
+}
+
+function evalWinning(p) {
+  // 3rd/4th down: does some route actually convert against this coverage?
+  const need = Math.min(G.drive.distance, p.yardline);
+  const snap = [...p.recs, ...p.defs].map(e => ({
+    e, x: e.x, y: e.y, vx: e.vx, vy: e.vy, wp: e.wp, dirX: e.dirX, dirY: e.dirY,
+    reactT: e.reactT, lastDir: e.lastDir,
+  }));
+  let ok = false;
+  for (let f = 0; f < 228 && !ok; f++) {
+    p.time += 1 / 60;
+    p.recs.forEach(r => updateRec(r, 1 / 60));
+    p.defs.forEach(d => updateDef(d, 1 / 60, p));
+    for (const r of p.recs) {
+      if (r.y >= need - 1 && openTo(p, r) >= 2.0) { ok = true; break; }
+    }
+  }
+  snap.forEach(s => {
+    s.e.x = s.x; s.e.y = s.y; s.e.vx = s.vx; s.e.vy = s.vy;
+    s.e.wp = s.wp; s.e.dirX = s.dirX; s.e.dirY = s.dirY;
+    s.e.reactT = s.reactT; s.e.lastDir = s.lastDir;
+  });
+  p.time = 0;
+  return ok;
+}
+
+// ================= pre-snap motion =================
+function startMotion() {
+  const p = G.play;
+  if (!p || G.state !== 'PRE' || p.motion) return;
+  const r = [...p.recs].sort((a, b) => Math.abs(a.x - CX) - Math.abs(b.x - CX))[0];
+  const toX = clamp(r.x < CX ? r.x + 16 : r.x - 16, 4, 49.3);
+  p.motion = { rec: r, fromX: r.x, toX, t: 0, dur: 1.1 };
+}
+
+function updateMotion(dt) {
+  const p = G.play;
+  const m = p.motion;
+  if (!m) return;
+  m.t = Math.min(m.dur, m.t + dt);
+  const k = m.t / m.dur;
+  const eased = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+  const nx = lerp(m.fromX, m.toX, eased);
+  const dx = nx - m.rec.x;
+  if (dx) {
+    m.rec.x = nx;
+    m.rec.startX += dx;
+    m.rec.wps.forEach(w => w.x += dx);
+    // man defenders follow their man across the formation: that's the tell
+    for (const d of p.defs) {
+      if (d.assignment && d.assignment.type === 'man' && d.assignment.rec === m.rec) d.x += dx;
+    }
+  }
+  if (m.t >= m.dur) p.motion = null;
+}
+
+function clonePlay(p) {
+  return {
+    yardline: p.yardline, firstDownY: p.firstDownY, formation: p.formation,
+    conceptName: p.concept.name, covId: p.cov.id, covName: p.cov.name, disguised: p.disguised,
+    qb: { x: p.qb.x, y: p.qb.y },
+    rb: { x: p.rb.x, y: p.rb.y },
+    ol: p.ol.map(o => ({ x: o.x, y: o.y })),
+    recs: p.recs.map(r => ({
+      idx: r.idx, num: r.num, startX: r.startX, x: r.x, y: r.y,
+      wps: r.wps.map(w => ({ x: w.x, y: w.y })),
+      wp: r.wp, cont: r.cont, dirX: r.dirX, dirY: r.dirY, speed: r.speed,
+    })),
+    defs: p.defs.map(d => ({
+      idx: d.idx, role: d.role, tag: d.tag, x: d.x, y: d.y, x0: d.x0, speed: d.speed,
+      assignment: d.assignment.type === 'man'
+        ? { type: 'man', lev: d.assignment.lev, rec: d.assignment.rec.idx }
+        : d.assignment.type === 'zone'
+        ? { type: 'zone', lm: { x: d.assignment.lm.x, y: d.assignment.lm.y } }
+        : { type: 'rush', win: d.assignment.win },
+    })),
+    drive: { down: G.drive.down, distance: G.drive.distance, yardline: G.drive.yardline },
+    plays: G.plays, total: G.total,
+  };
+}
+
+function restorePlay(s) {
+  const recs = s.recs.map(r => ({
+    ...r,
+    wps: r.wps.map(w => ({ x: w.x, y: w.y })),
+    vx: 0, vy: 0, tracking: false, trackingPoint: null,
+  }));
+  const defs = s.defs.map(d => ({
+    ...d,
+    vx: 0, vy: 0, reactT: 0, lastDir: undefined,
+    assignment: d.assignment.type === 'zone' ? { ...d.assignment, lm: { ...d.assignment.lm } } : { ...d.assignment },
+  }));
+  defs.forEach(d => { if (d.assignment.type === 'man') d.assignment.rec = recs[d.assignment.rec]; });
+
+  G.play = {
+    yardline: s.yardline, firstDownY: s.firstDownY, carrier: null, catchY: 0, catchOpen: 0,
+    disguised: s.disguised, motion: null,
+    formation: s.formation,
+    concept: { name: s.conceptName },
+    cov: { id: s.covId, name: s.covName },
+    recs, defs,
+    qb: { x: s.qb.x, y: s.qb.y, vx: 0, vy: 0 },
+    rb: { x: s.rb.x, y: s.rb.y },
+    ol: s.ol.map(o => ({ x: o.x, y: o.y })),
+    time: 0, ball: null, result: null, history: [],
+    initial: s,
+  };
+  G.drive = { down: s.drive.down, distance: s.drive.distance, yardline: s.drive.yardline };
+  G.plays = s.plays;
+  G.total = s.total;
+  G.state = 'PRE';
+  camY = 0;
+  replaySnap = null;
+}
+
+// ================= simulation =================
+function openTo(p, r) {
+  let bd = 1e9;
+  for (const d of p.defs) {
+    if (d.assignment && d.assignment.type === 'rush') continue;
+    bd = Math.min(bd, Math.hypot(d.x - r.x, d.y - r.y));
+  }
+  return bd;
+}
+
+function pressureLevel(p) {
+  let best = 99;
+  for (const d of p.defs) {
+    const a = d.assignment;
+    if (a.type === 'rush' && p.time >= a.win) {
+      best = Math.min(best, Math.hypot(d.x - p.qb.x, d.y - p.qb.y));
+    }
+  }
+  return best;
+}
+
+function futureRecPos(r, t) {
+  // where the receiver will be along his route t seconds from now
+  let x = r.x, y = r.y, wp = r.wp;
+  let dirX = r.dirX, dirY = r.dirY;
+  let rem = t, guard = 0;
+  while (rem > 0 && guard++ < 60) {
+    let tx = null, ty = null;
+    if (wp < r.wps.length) { tx = r.wps[wp].x; ty = r.wps[wp].y; }
+    else if (r.cont) { tx = x + (dirX || 0); ty = y + (dirY || 1); }
+    if (tx === null) break;
+    let dx = tx - x, dy = ty - y;
+    const dd = Math.hypot(dx, dy) || 1;
+    const step = r.speed * rem;
+    if (wp < r.wps.length && step >= dd) {
+      x = tx; y = ty;
+      rem -= dd / r.speed;
+      wp++;
+      continue;
+    }
+    dx /= dd; dy /= dd;
+    x = clamp(x + dx * step, 1, 52.3);
+    y += dy * step;
+    dirX = dx; dirY = dy;
+    rem = 0;
+  }
+  return { x, y };
+}
+
+function projectedOpen(p, r, t) {
+  const spot = futureRecPos(r, t);
+  spot.x = clamp(spot.x, 1, 52.3);
+  spot.y = Math.min(spot.y, p.yardline + 8);
+  let bd = 1e9;
+  for (const d of p.defs) {
+    const dist = Math.hypot(d.x - spot.x, d.y - spot.y);
+    // how close can this defender get in t seconds, from where he stands now?
+    bd = Math.min(bd, Math.max(0, dist - d.speed * t * 0.6));
+  }
+  return { open: bd, spot };
+}
+
+function evaluateRead(p, r, type, dur, dist) {
+  // was this the right target against the actual coverage?
+  const opts = p.recs.map(rc => {
+    const po = projectedOpen(p, rc, dur);
+    const need = Math.min(G.drive.distance, p.yardline);
+    const stakes = G.drive.down >= 3 ? (po.spot.y >= need - 1 ? 2.5 : -2.0) : 0;
+    const mu = matchupScore(p.cov.id, rc.route) * 0.6;
+    return { r: rc, open: po.open, spot: po.spot, v: po.open + clamp(po.spot.y, 0, 25) * 0.08 + mu + stakes };
+  }).sort((a, b) => b.v - a.v);
+  const rank = opts.findIndex(o => o.r === r) + 1;
+
+  // traffic in the throwing lane
+  let traffic = 0;
+  const ax = p.qb.x, ay = p.qb.y;
+  const abx = r.x - ax, aby = r.y - ay;
+  const len2 = abx * abx + aby * aby || 1;
+  for (const d of p.defs) {
+    const t = clamp(((d.x - ax) * abx + (d.y - ay) * aby) / len2, 0, 1);
+    const dd = Math.hypot(d.x - (ax + abx * t), d.y - (ay + aby * t));
+    if (t > 0.08 && t < 0.95 && dd < 1.6) traffic++;
+  }
+
+  // what window would each ball type actually give?
+  // a lob hangs longer, so defenders close more on the ball; a bullet can be jumped in the lane
+  const projOpen = projectedOpen(p, r, dur).open;
+
+  // ball type: tight windows need velocity, deep room wants touch,
+  // a lob into traffic is how you get picked
+  const tight = projOpen < 2.5;
+  let typeOk;
+  if (tight) typeOk = type === 'bullet' ? 'good' : 'bad';
+  else if (dist >= 14) typeOk = type === 'lob' ? 'good' : 'ok';
+  else typeOk = type === 'bullet' ? 'good' : traffic >= 1 ? 'bad' : 'ok';
+
+  // timing: does the ball arrive near the receiver's best window?
+  const oAt = projOpen;
+  const oBefore = projectedOpen(p, r, Math.max(0.1, dur - 0.4)).open;
+  const oAfter = projectedOpen(p, r, dur + 0.4).open;
+  const peak = Math.max(oAt, oBefore, oAfter);
+  let timing;
+  if (oAt >= 2.5 || oAt >= peak - 0.6) timing = 'good';
+  else if (oAfter > oAt + 1.5) timing = 'early';
+  else if (oBefore > oAt + 1.0) timing = 'late';
+  else timing = 'ok';
+  if (p.time > 3.4 && timing === 'good') timing = 'ok';
+
+  const viability = clamp(opts[0].open / 2.5, 0.25, 1);
+  const score = Math.round((rank === 1 ? 50 : rank === 2 ? 34 : rank === 3 ? 14 : 0) * viability
+    + (typeOk === 'good' ? 25 : typeOk === 'ok' ? 16 : 0)
+    + (timing === 'good' ? 25 : timing === 'ok' ? 14 : 0));
+
+  return { score, rank, best: opts[0].r.idx, bestOpen: +opts[0].open.toFixed(1), bestSpot: { x: opts[0].spot.x, y: opts[0].spot.y }, typeOk, timing, traffic, dur };
+}
+
+function updateRec(r, dt) {
+  if (r.tracking && r.trackingPoint) {
+    let dx = r.trackingPoint.x - r.x, dy = r.trackingPoint.y - r.y;
+    const dd = Math.hypot(dx, dy);
+    if (dd > 0.2) {
+      dx /= dd; dy /= dd;
+      const step = Math.min(r.speed * dt, dd);
+      r.x += dx * step; r.y += dy * step;
+      r.dirX = dx; r.dirY = dy;
+      r.vx = dx * r.speed; r.vy = dy * r.speed;
+      return;
+    }
+  }
+  let tx = null, ty = null;
+  if (r.wp < r.wps.length) {
+    tx = r.wps[r.wp].x; ty = r.wps[r.wp].y;
+  } else if (r.cont) {
+    tx = r.x + (r.dirX || 0); ty = r.y + (r.dirY || 1);
+  }
+  if (tx === null) {
+    r.vx *= 0.85; r.vy *= 0.85;
+    return;
+  }
+  let dx = tx - r.x, dy = ty - r.y;
+  const dd = Math.hypot(dx, dy) || 1;
+  if (r.wp < r.wps.length && dd < 0.3) {
+    r.wp++;
+    return updateRec(r, dt);
+  }
+  dx /= dd; dy /= dd;
+  r.dirX = dx; r.dirY = dy;
+  r.x = clamp(r.x + dx * r.speed * dt, 1, 52.3);
+  r.y += dy * r.speed * dt;
+  r.vx = dx * r.speed; r.vy = dy * r.speed;
+}
+
+// chance a man defender reads a route break perfectly (no penalty)
+let DEF_READ_CHANCE = 0.12;
+let DEF_REACT_MULT = 2;
+
+function updateDef(d, dt, p) {
+  const a = d.assignment;
+  let tx = d.x, ty = d.y;
+
+  if (a.type === 'man') {
+    const r = a.rec;
+    let rx = r.dirX, ry = r.dirY;
+    const rl = Math.hypot(rx, ry) || 1;
+    rx /= rl; ry /= rl;
+    if (!d.lastDir) d.lastDir = { x: rx, y: ry };
+    if (d.reactT > 0) {
+      // beaten by the break: honors the old route for a beat
+      d.reactT -= dt;
+      tx = d.x + d.lastDir.x * 3;
+      ty = d.y + d.lastDir.y * 3;
+      if (d.reactT <= 0) d.lastDir = { x: rx, y: ry };
+    } else {
+      const dot = rx * d.lastDir.x + ry * d.lastDir.y;
+      if (dot < 0.7 && Math.hypot(r.vx, r.vy) > 3 && Math.random() >= DEF_READ_CHANCE) {
+        // sharp cuts (double moves) are harder to recover from
+        d.reactT = rand(0.3, 0.5) * (dot < 0.2 ? 1.35 : 1) * DEF_REACT_MULT;
+      } else {
+        d.lastDir = { x: rx, y: ry };
+      }
+      tx = r.x + r.vx * 0.22;
+      ty = r.y + (a.lev === 'over' ? 2.2 : -1.2);
+    }
+  } else if (a.type === 'zone') {
+    tx = a.lm.x; ty = a.lm.y;
+    if (p.time > 0.7) {
+      let best = null, bd = 8.5;
+      for (const r of p.recs) {
+        const dd = Math.hypot(r.x - d.x, r.y - d.y);
+        if (dd < bd && r.y > 0.5) { bd = dd; best = r; }
+      }
+      if (best) { tx = best.x + best.vx * 0.35; ty = best.y + best.vy * 0.35; }
+    }
+  } else if (a.type === 'rush') {
+    if (p.time < a.win) {
+      tx = d.x0 + Math.sin(p.time * 6 + d.idx) * 0.4;
+      ty = 1.0;
+    } else {
+      tx = p.qb.x; ty = p.qb.y;
+    }
+  }
+
+  if (p.ball && p.ball.t > 0.45) {
+    const L = p.ball.landing;
+    const dd = Math.hypot(L.x - d.x, L.y - d.y);
+    if (a.type === 'man' || (a.type !== 'rush' && dd < 14)) { tx = L.x; ty = L.y; }
+  }
+
+  let dx = tx - d.x, dy = ty - d.y;
+  const dd = Math.hypot(dx, dy);
+  const maxV = (a.type === 'rush' && p.time >= a.win) ? 7.3 : d.speed * (d.reactT > 0 ? 0.6 : 1);
+  let desVx = 0, desVy = 0;
+  if (dd > 0.15) {
+    const sp = Math.min(maxV, dd * 6);
+    desVx = (dx / dd) * sp;
+    desVy = (dy / dd) * sp;
+  }
+  const k = Math.min(1, dt * 7);
+  d.vx += (desVx - d.vx) * k;
+  d.vy += (desVy - d.vy) * k;
+  d.x += d.vx * dt;
+  d.y += d.vy * dt;
+}
+
+function checkSack(p) {
+  for (const d of p.defs) {
+    const a = d.assignment;
+    if (a.type === 'rush' && p.time >= a.win &&
+        Math.hypot(d.x - p.qb.x, d.y - p.qb.y) < 1.15) {
+      finish('sack', {});
+      return;
+    }
+  }
+}
+
+function updatePlay(dt) {
+  const p = G.play;
+  p.time += dt;
+
+  if (G.state === 'YAC') {
+    camY += (clamp(p.carrier.y - 20, 0, 60) - camY) * Math.min(1, dt * 3);
+    updateYAC(dt);
+    return;
+  }
+
+  if (G.state === 'LIVE') {
+    const qb = p.qb;
+    let mx = (keys['d'] || keys['arrowright'] ? 1 : 0) - (keys['a'] || keys['arrowleft'] ? 1 : 0);
+    let my = (keys['w'] || keys['arrowup'] ? 1 : 0) - (keys['s'] || keys['arrowdown'] ? 1 : 0);
+    const mm = Math.hypot(mx, my);
+    if (mm > 0) { mx /= mm; my /= mm; }
+    const sp = 7.2;
+    qb.x = clamp(qb.x + mx * sp * dt, 14, 39);
+    qb.y = clamp(qb.y + my * sp * dt, -13, -0.6); // stay behind the line of scrimmage
+    qb.vx = mx * sp; qb.vy = my * sp;
+  }
+
+  p.recs.forEach(r => updateRec(r, dt));
+  p.defs.forEach(d => updateDef(d, dt, p));
+
+  if (p.ball) {
+    const b = p.ball;
+    b.t += dt;
+    const k = Math.min(1, b.t / b.dur);
+    b.x = lerp(b.x0, b.landing.x, k);
+    b.y = lerp(b.y0, b.landing.y, k);
+    b.h = Math.sin(k * Math.PI) * (b.type === 'lob' ? 3.4 : b.type === 'touch' ? 2.4 : 1.4);
+    camY += (clamp(b.y - 22, 0, 60) - camY) * Math.min(1, dt * 4);
+    // the target adjusts to the ball early; defenders have to find it
+    const recLate = b.t / b.dur > 0.12;
+    b.target.tracking = recLate;
+    b.target.trackingPoint = recLate ? b.landing : null;
+    if (b.t >= b.dur) resolveThrow();
+  } else if (G.state === 'LIVE') {
+    checkSack(p);
+  }
+}
+
+// ================= after the catch =================
+function updateYAC(dt) {
+  const p = G.play;
+  const c = p.carrier;
+
+  let best = { x: 0, y: 1 }, bestScore = -1e9;
+  for (const ang of [-1.0, -0.65, -0.3, 0, 0.3, 0.65, 1.0]) {
+    const dx = Math.sin(ang), dy = Math.cos(ang);
+    const px = c.x + dx * 3, py = c.y + dy * 3;
+    let score = dy * 2.5;
+    for (const d of p.defs) score -= Math.max(0, 7 - Math.hypot(d.x - px, d.y - py));
+    if (px < 2.5 || px > 50.8) score -= 8;
+    if (score > bestScore) { bestScore = score; best = { x: dx, y: dy }; }
+  }
+  c.dirX = best.x; c.dirY = best.y;
+  const carrySpeed = c.speed * 0.97;
+  c.x = clamp(c.x + c.dirX * carrySpeed * dt, 1, 52.3);
+  c.y += c.dirY * carrySpeed * dt;
+  c.vx = c.dirX * carrySpeed; c.vy = c.dirY * carrySpeed;
+
+  const chasers = [...p.defs].sort((a, b) =>
+    Math.hypot(a.x - c.x, a.y - c.y) - Math.hypot(b.x - c.x, b.y - c.y));
+  const blockers = p.recs.filter(r => r !== c);
+  blockers.forEach((r, i) => {
+    const tgt = chasers[i];
+    if (!tgt) return;
+    const dx = tgt.x - r.x, dy = tgt.y - r.y;
+    const dd = Math.hypot(dx, dy) || 1;
+    if (dd > 0.7) {
+      const step = r.speed * 0.85 * dt;
+      r.x += dx / dd * step;
+      r.y += dy / dd * step;
+    }
+    r.dirX = dx / dd; r.dirY = dy / dd;
+  });
+
+  for (const d of p.defs) {
+    let blocked = false;
+    for (const b of blockers) {
+      if (Math.hypot(b.x - d.x, b.y - d.y) < 1.1) { blocked = true; break; }
+    }
+    const dx = c.x - d.x, dy = c.y - d.y;
+    const dd = Math.hypot(dx, dy) || 1;
+    const sp = d.speed * (blocked ? 0.55 : 1.08);
+    d.x += dx / dd * sp * dt;
+    d.y += dy / dd * sp * dt;
+  }
+
+  let near = 1e9;
+  for (const d of p.defs) near = Math.min(near, Math.hypot(d.x - c.x, d.y - c.y));
+  if (c.y >= p.yardline) { endYAC(true); return; }
+  if (near < 1.0 || p.time - p.yacStart > 5) { endYAC(false); return; }
+}
+
+function endYAC(td) {
+  const p = G.play;
+  const total = td ? p.yardline : Math.max(0, p.carrier.y);
+  const yac = total - p.catchY;
+  finish('catch', { open: p.catchOpen, catchY: p.catchY, yac, yards: total, td, contest: p.catchContest || 0 });
+}
+
+function recordSnapshot() {
+  const p = G.play;
+  if (!p || !p.history || p.history.length > 1400) return;
+  p.history.push({
+    t: p.time,
+    qb: { x: p.qb.x, y: p.qb.y },
+    recs: p.recs.map(r => ({ x: r.x, y: r.y, dirX: r.dirX, dirY: r.dirY })),
+    defs: p.defs.map(d => ({ x: d.x, y: d.y, vx: d.vx, vy: d.vy })),
+  });
+}
+
+function analyzeBestRead(p) {
+  // replay the play with no throw and find the best option at any moment
+  if (!p.history || !p.history.length) return;
+  const start = p.history[0];
+  const saved = {
+    recs: p.recs.map(r => ({ x: r.x, y: r.y, vx: r.vx, vy: r.vy, wp: r.wp, dirX: r.dirX, dirY: r.dirY, tracking: r.tracking, trackingPoint: r.trackingPoint })),
+    defs: p.defs.map(d => ({ x: d.x, y: d.y, vx: d.vx, vy: d.vy, reactT: d.reactT, lastDir: d.lastDir })),
+    time: p.time, ball: p.ball,
+  };
+  p.recs.forEach((r, i) => {
+    const s = start.recs[i];
+    r.x = s.x; r.y = s.y; r.dirX = s.dirX; r.dirY = s.dirY;
+    r.vx = s.dirX * r.speed; r.vy = s.dirY * r.speed;
+    r.wp = 0; r.tracking = false; r.trackingPoint = null;
+  });
+  p.defs.forEach((d, i) => {
+    const s = start.defs[i];
+    d.x = s.x; d.y = s.y; d.vx = s.vx; d.vy = s.vy;
+    d.reactT = 0; d.lastDir = undefined;
+  });
+  p.ball = null;
+  p.time = start.t;
+
+  // simulate the no-throw play, keeping every frame
+  const frames = [];
+  for (let f = 0; f < 240; f++) {
+    p.time += 1 / 60;
+    p.recs.forEach(r => updateRec(r, 1 / 60));
+    p.defs.forEach(d => updateDef(d, 1 / 60, p));
+    frames.push({
+      t: p.time,
+      qb: { x: p.qb.x, y: p.qb.y },
+      recs: p.recs.map(r => ({ x: r.x, y: r.y, dirX: r.dirX, dirY: r.dirY })),
+      defs: p.defs.map(d => ({ x: d.x, y: d.y, vx: d.vx, vy: d.vy, rush: d.assignment.type === 'rush' })),
+    });
+    // once the pocket collapses there is no read to make
+    let pressure = false;
+    for (const d of p.defs) {
+      const a = d.assignment;
+      if (a.type === 'rush' && p.time >= a.win && Math.hypot(d.x - p.qb.x, d.y - p.qb.y) < 1.3) { pressure = true; break; }
+    }
+    if (pressure) break;
+  }
+
+  // if you threw at frame i the ball arrives when the receiver reaches the spot:
+  // read the real separation at that exact frame instead of projecting it
+  const cands = [];
+  for (let i = 0; i < frames.length; i += 6) {
+    const fr = frames[i];
+    for (let k = 0; k < fr.recs.length; k++) {
+      const r0 = fr.recs[k];
+      const dist = Math.hypot(r0.x - fr.qb.x, r0.y - fr.qb.y);
+      const dur = clamp(dist / 21, 0.22, 3.0);
+      const arr = frames[Math.min(frames.length - 1, i + Math.round(dur * 60))];
+      const spot = arr.recs[k];
+      let open = 1e9;
+      for (const dd of arr.defs) {
+        if (dd.rush) continue;
+        open = Math.min(open, Math.hypot(dd.x - spot.x, dd.y - spot.y));
+      }
+      cands.push({
+        v: open + clamp(spot.y, 0, 25) * 0.08 + matchupScore(p.cov.id, p.recs[k].route) * 0.6,
+        idx: k, t: fr.t, arrivalT: arr.t, open: +open.toFixed(1),
+        spot: { x: spot.x, y: spot.y },
+        recPos: { x: spot.x, y: spot.y },
+        snap: arr,
+      });
+    }
+  }
+
+  let best = null;
+  for (const c of cands) if (!best || c.v > best.v) best = c;
+  // earlier is better when the window is comparable, not when it is much worse
+  p.bestRead = cands.find(c => c.v >= best.v - 1.0) || best;
+  p.bestTrace = frames;
+
+  p.recs.forEach((r, i) => Object.assign(r, saved.recs[i]));
+  p.defs.forEach((d, i) => Object.assign(d, saved.defs[i]));
+  p.time = saved.time;
+  p.ball = saved.ball;
+}
+
+// ================= actions =================
+const keys = {};
+
+function snap() {
+  if (!G.play) return;
+  G.state = 'LIVE';
+  G.play.time = 0;
+  G.play.motion = null;
+}
+
+function throwBall(type, idx) {
+  const p = G.play;
+  if (!p || G.state !== 'LIVE' || p.ball) return;
+  const r = p.recs[idx];
+  if (!r) return;
+  const qb = p.qb;
+  const d0 = Math.hypot(r.x - qb.x, r.y - qb.y);
+  const speed = type === 'bullet' ? 27 : type === 'touch' ? 21 : 17;
+  let dur = clamp(d0 / speed, 0.22, 3.0);
+  let spot = { x: r.x, y: r.y };
+  for (let i = 0; i < 3; i++) {
+    spot = futureRecPos(r, dur);
+    dur = clamp(Math.hypot(spot.x - qb.x, spot.y - qb.y) / speed, 0.22, 3.0);
+  }
+  spot = futureRecPos(r, dur);
+  const leadX = spot.x;
+  const leadY = spot.y;
+
+  const press = pressureLevel(p);
+  // a clean pocket means a perfectly placed ball; only pressure causes misses
+  const err = press < 3 ? (3 - press) * 0.7 : 0;
+
+  // most of the miss is along the receiver's path (timing), not across it (placement)
+  let pdx = spot.x - r.x, pdy = spot.y - r.y;
+  const plen = Math.hypot(pdx, pdy);
+  if (plen > 0.1) { pdx /= plen; pdy /= plen; } else { pdx = 0; pdy = 1; }
+  const eAlong = randn() * err;
+  const eAcross = randn() * err * 0.35;
+  const landing = {
+    x: clamp(leadX + pdx * eAlong - pdy * eAcross, 0.8, 52.5),
+    y: leadY + pdy * eAlong + pdx * eAcross,
+  };
+
+  p.ball = {
+    x: qb.x, y: qb.y, x0: qb.x, y0: qb.y,
+    landing, t: 0, dur, type, target: r, h: 0,
+    openAtThrow: openTo(p, r),
+    pressureAtThrow: press,
+    releaseTime: p.time,
+    read: evaluateRead(p, r, type, dur, d0),
+  };
+  G.state = 'FLIGHT';
+}
+
+function throwAway() {
+  const p = G.play;
+  if (!p || G.state !== 'LIVE' || p.ball) return;
+  finish('throwaway', { pressure: pressureLevel(p) });
+}
+
+function resolveThrow() {
+  const p = G.play;
+  const b = p.ball;
+  const L = b.landing;
+  const r = b.target;
+
+  if (L.x < 0.4 || L.x > 52.9) { finish('incomplete', { open: b.openAtThrow, oob: true }); return; }
+
+  const recDist = Math.hypot(r.x - L.x, r.y - L.y);
+
+  const open = openTo(p, r);
+  let contest = 0;
+  let intP = 0;
+  let nd = 1e9;
+  for (const d of p.defs) {
+    if (d.assignment.type === 'rush') continue; // rushers are not covering anyone
+    const db = Math.hypot(d.x - L.x, d.y - L.y);
+    const dr = Math.hypot(d.x - r.x, d.y - r.y);
+    nd = Math.min(nd, db);
+    if (dr < 2.6) contest++;
+    if (db < 1.6 && db < recDist + 0.3) intP += (1 - db / 1.6) * 0.25;
+  }
+  intP = Math.min(0.55, intP);
+
+  const acc = clamp(1 - recDist / 8, 0.2, 1);
+  const openP = clamp(0.1 + open * 0.29, 0.1, 0.98) * Math.pow(0.72, Math.max(0, contest - 1));
+  const catchP = openP * acc;
+
+  const roll = Math.random();
+  let outcome;
+  if (roll < intP) outcome = 'int';
+  else if (roll < intP + catchP) outcome = 'catch';
+  else outcome = (nd > 2.2 && recDist < 1.5) ? 'catch' : 'incomplete'; // no drops: clean throws don't vanish
+
+  if (outcome === 'int') {
+    finish('int', { open, recDist, contest });
+  } else if (outcome === 'catch') {
+    p.catchY = Math.min(Math.max(1, L.y), p.yardline);
+    p.catchOpen = open;
+    p.catchContest = contest;
+    p.carrier = r;
+    p.yacStart = p.time;
+    G.state = 'YAC';
+  } else {
+    finish('incomplete', { open, recDist, contest });
+  }
+}
+
+function finish(kind, data) {
+  const p = G.play;
+  const b = p.ball;
+  const open = data.open ?? 0;
+  const tRelease = b ? b.releaseTime : p.time;
+  const yards = data.yards || 0;
+  const pre = { down: G.drive.down, distance: G.drive.distance, yardline: G.drive.yardline };
+  const converted = kind === 'catch' && (data.td || yards >= pre.distance);
+  let grade, title, detail;
+
+  if (kind === 'catch') {
+    grade = data.td ? 200 : Math.min(200, 100 + yards * 3.2 + (open >= 3 ? 10 : 0) + (tRelease < 2.8 ? 5 : 0));
+    title = data.td ? 'TOUCHDOWN' : pre.down >= 3 && !converted ? 'SHORT OF THE STICKS' : yards >= 18 ? 'DIME. COMPLETE' : 'COMPLETE';
+    detail = Math.round(data.catchY) + ' yd catch, ' + Math.round(data.yac) + ' YAC';
+  } else if (kind === 'incomplete') {
+    grade = 40 + (open >= 3 ? 30 : open >= 1.5 ? 15 : 0);
+    title = 'INCOMPLETE';
+    detail = data.oob ? 'Out of bounds.'
+      : data.recDist > 1.5 ? 'Off target.'
+      : open < 1.5 ? 'Tight window.'
+      : 'Broken up.';
+  } else if (kind === 'int') {
+    grade = 0;
+    title = 'INTERCEPTED';
+    detail = 'Bad decision.';
+  } else if (kind === 'throwaway') {
+    const pressured = data.pressure < 3;
+    grade = pressured ? 60 : 25;
+    title = 'THROWN AWAY';
+    detail = pressured ? 'Smart. Avoided the hit.' : 'Wasted the down.';
+  } else {
+    grade = 5;
+    title = 'SACKED';
+    detail = 'Get rid of it sooner.';
+  }
+
+  // stakes: money downs change what a play is worth
+  if (converted) grade = Math.min(200, grade + 15);
+  else if (pre.down >= 3) grade = Math.max(0, grade - 40);
+
+  let gained = 0;
+  if (kind === 'catch') gained = Math.round(yards);
+  else if (kind === 'sack') gained = Math.round(G.play.qb.y);
+
+  if (data.td) {
+    G.drive.down = 1; G.drive.distance = 10; G.drive.yardline = 75;
+  } else if (kind === 'int') {
+    G.drive.down = 1; G.drive.distance = 10; G.drive.yardline = Math.round(rand(62, 82));
+  } else {
+    G.drive.yardline = clamp(G.drive.yardline - gained, 1, 99);
+    if (gained >= pre.distance) {
+      G.drive.down = 1;
+      G.drive.distance = Math.min(10, G.drive.yardline);
+    } else {
+      G.drive.down++;
+      G.drive.distance = Math.max(1, pre.distance - gained);
+      if (G.drive.down > 4) {
+        G.drive.down = 1;
+        G.drive.distance = 10;
+        G.drive.yardline = Math.round(rand(62, 82));
+      }
+    }
+  }
+  const post = { down: G.drive.down, distance: G.drive.distance, yardline: G.drive.yardline };
+
+  p.result = { kind, grade, title, detail, open, yards, tRelease, coverage: p.cov.name, disguised: p.disguised, catchY: data.catchY || 0, yac: data.yac || 0, td: !!data.td, contest: data.contest || 0, converted, read: b ? b.read : null, pre, post };
+  if (b) analyzeBestRead(p);
+  G.plays++;
+  G.total += grade;
+  G.state = 'RESULT';
+}
+
+// ================= input =================
+function tryThrow(mod, idx) {
+  throwBall(mod ? 'touch' : 'bullet', idx);
+}
+
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if (e.repeat) return;
+
+  if (G.state === 'PRE' && k === ' ') { e.preventDefault(); snap(); return; }
+  if (G.state === 'PRE' && k === 'm') { startMotion(); return; }
+  if (G.state === 'RESULT' && k === ' ') { e.preventDefault(); newPlay(); return; }
+  if (G.state === 'RESULT' && k === 'r') { if (G.play && G.play.initial) restorePlay(G.play.initial); return; }
+  if (G.state === 'LIVE') {
+    const n = parseInt(k, 10);
+    if (n >= 1 && n <= 4) { tryThrow(e.shiftKey, n - 1); }
+  }
+});
+
+window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+
+const hold = { active: false, idx: -1, t0: 0 };
+const CHARGE_MS = 170;
+
+cv.addEventListener('pointerdown', (e) => {
+  if (G.state === 'PRE') { snap(); return; }
+  if (G.state !== 'LIVE') return;
+  const rect = cv.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  let best = -1, bd = 48;
+  G.play.recs.forEach((r, i) => {
+    const pr = project(r.x, r.y);
+    const dd = Math.hypot(pr.x - mx, pr.y - my);
+    if (dd < bd) { bd = dd; best = i; }
+  });
+  if (e.button === 2) {
+    if (best >= 0) throwBall('lob', best);
+    return;
+  }
+
+  if (best >= 0) { hold.active = true; hold.idx = best; hold.t0 = performance.now(); return; }
+
+  // clicked outside the field: throw it away
+  const w = screenToWorld(mx, my);
+  if (w && (w.x < 0.5 || w.x > 52.8)) throwAway();
+});
+
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+let replaySnap = null;
+
+cv.addEventListener('pointermove', (e) => {
+  replaySnap = null;
+  if (G.state !== 'RESULT' || !G.play || !G.play.result) return;
+  const p = G.play;
+  const rect = cv.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const targets = [];
+  if (p.bestRead) targets.push({ spot: p.bestRead.recPos, snap: p.bestRead.snap });
+  if (p.ball && p.history.length) {
+    let h = null, bd = 1e9;
+    for (const s of p.history) {
+      const dd = Math.abs(s.t - p.result.tRelease);
+      if (dd < bd) { bd = dd; h = s; }
+    }
+    if (h) targets.push({ spot: p.ball.landing, snap: h });
+  }
+  for (const tg of targets) {
+    const pr = project(tg.spot.x, tg.spot.y);
+    if (Math.hypot(pr.x - mx, pr.y - my) < 36) { replaySnap = tg.snap; return; }
+  }
+});
+
+cv.addEventListener('pointerleave', () => { replaySnap = null; });
+
+window.addEventListener('pointerup', () => {
+  if (!hold.active) return;
+  hold.active = false;
+  if (G.state !== 'LIVE') return;
+  const held = performance.now() - hold.t0;
+  throwBall(held < CHARGE_MS ? 'touch' : 'bullet', hold.idx);
+});
+
+// ================= drawing =================
+const FIELD_END = 104;
+
+function drawField() {
+  ctx.fillStyle = '#0a0f0d';
+  ctx.fillRect(0, 0, W, H);
+
+  for (const c of crowd) {
+    const pr = project(c.x, c.y);
+    if (pr.y < -8 || pr.y > H + 8) continue;
+    const sz = Math.max(1, Math.min(4, pr.s * 0.09));
+    ctx.fillStyle = c.c;
+    ctx.fillRect(pr.x, pr.y, sz, sz);
+  }
+
+  const gl = G.play ? G.play.yardline : 65;
+  const fieldEnd = G.play ? Math.min(FIELD_END, gl + 10) : FIELD_END;
+
+  quad(-4, -16, 57.33, fieldEnd, '#11361f');
+  for (let y = -15, i = 0; y < fieldEnd; y += 5, i++) {
+    quad(0, y, 53.33, Math.min(y + 5, fieldEnd), i % 2 ? '#1e7439' : '#1a6a34');
+  }
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+  ctx.lineWidth = 1;
+  for (let y = -15; y <= fieldEnd; y += 5) {
+    const a = project(0, y), b = project(53.33, y);
+    if (a.y < -20 || a.y > H + 20) continue;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  for (let y = -14; y < fieldEnd; y++) {
+    for (const x of [3.3, 50.03]) {
+      const a = project(x, y), b = project(x, y + 0.55);
+      if (a.y < -20 || a.y > H + 20 || a.y - b.y < 1) continue;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+  }
+
+  quad(0, gl, 53.33, gl + 10, '#10345c');
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 2;
+  for (const x of [0, 53.33]) {
+    const a = project(x, -15), b = project(x, fieldEnd);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+
+  const g0 = project(0, gl), g1 = project(53.33, gl);
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(g0.x, g0.y);
+  ctx.lineTo(g1.x, g1.y);
+  ctx.stroke();
+
+  const b0 = project(0, gl + 10), b1 = project(53.33, gl + 10);
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(b0.x, b0.y);
+  ctx.lineTo(b1.x, b1.y);
+  ctx.stroke();
+
+  if (G.play) {
+    ctx.fillStyle = 'rgba(255,255,255,0.4)';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let yard = 10; yard < 100; yard += 10) {
+      const wy = yard + G.play.yardline - 100;
+      if (wy < -14 || wy > fieldEnd) continue;
+      const pr = project(5, wy);
+      if (pr.y < -10 || pr.y > H + 10) continue;
+      ctx.font = '700 ' + Math.round(clamp(pr.s * 1.2, 7, 34)) + 'px ' + FONT;
+      const label = yard <= 50 ? String(yard) : String(100 - yard);
+      ctx.fillText(label, pr.x, pr.y);
+      const pr2 = project(48.3, wy);
+      ctx.fillText(label, pr2.x, pr2.y);
+    }
+  }
+
+  const l0 = project(0, 0), l1 = project(53.33, 0);
+  ctx.strokeStyle = 'rgba(70,150,255,0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(l0.x, l0.y);
+  ctx.lineTo(l1.x, l1.y);
+  ctx.stroke();
+
+  if (G.play && G.play.firstDownY > 0 && G.play.firstDownY < FIELD_END) {
+    const f0 = project(0, G.play.firstDownY), f1 = project(53.33, G.play.firstDownY);
+    ctx.strokeStyle = G.drive.down === 4 ? 'rgba(255,64,64,0.9)' : 'rgba(255,214,10,0.7)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(f0.x, f0.y);
+    ctx.lineTo(f1.x, f1.y);
+    ctx.stroke();
+  }
+}
+
+function drawRoutes(p) {
+  const alpha = G.state === 'PRE' ? 0.3 : 0.12;
+  const markAlpha = Math.min(0.75, alpha + 0.15);
+  for (const r of p.recs) {
+    const pts = [{ x: r.startX, y: 0 }, ...r.wps];
+    if (r.cont && pts.length >= 2) {
+      const a = pts[pts.length - 2], b = pts[pts.length - 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dd = Math.hypot(dx, dy) || 1;
+      pts.push({ x: clamp(b.x + dx / dd * 7, 1, 52.3), y: b.y + dy / dd * 7 });
+    }
+
+    ctx.setLineDash([6, 6]);
+    ctx.strokeStyle = 'rgba(255,255,255,' + alpha + ')';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    const s0 = project(pts[0].x, pts[0].y);
+    ctx.moveTo(s0.x, s0.y);
+    for (let i = 1; i < pts.length; i++) {
+      const pr = project(pts[i].x, pts[i].y);
+      ctx.lineTo(pr.x, pr.y);
+    }
+    ctx.stroke();
+
+    // end marker: arrow = route keeps going, bar = route settles here
+    const end = pts[pts.length - 1];
+    const prev = pts[pts.length - 2] || end;
+    const e = project(end.x, end.y);
+    const pv = project(prev.x, prev.y);
+    let ax = e.x - pv.x, ay = e.y - pv.y;
+    const al = Math.hypot(ax, ay) || 1;
+    ax /= al; ay /= al;
+    ctx.setLineDash([]);
+    if (r.cont) {
+      ctx.beginPath();
+      ctx.moveTo(e.x + ax * 4, e.y + ay * 4);
+      ctx.lineTo(e.x - ax * 5 - ay * 5, e.y - ay * 5 + ax * 5);
+      ctx.lineTo(e.x - ax * 5 + ay * 5, e.y - ay * 5 - ax * 5);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255,255,255,' + markAlpha + ')';
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(e.x - ay * 6, e.y + ax * 6);
+      ctx.lineTo(e.x + ay * 6, e.y - ax * 6);
+      ctx.strokeStyle = 'rgba(255,255,255,' + markAlpha + ')';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+  ctx.setLineDash([]);
+}
+
+function drawPlayer(x, y, dx, dy, fill, stroke, label, opts) {
+  opts = opts || {};
+  const pr = project(x, y);
+  const px = pr.x, py = pr.y;
+  const rad = clamp(0.72 * pr.s, 4, 30);
+
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(px + rad * 0.25, py + rad * 0.4, rad * 0.95, rad * 0.5, 0, 0, 7);
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(px, py, rad, 0, 7);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.lineWidth = Math.max(1.5, rad * 0.16);
+  ctx.strokeStyle = stroke;
+  ctx.stroke();
+
+  const fl = Math.hypot(dx, dy) || 1;
+  ctx.beginPath();
+  ctx.arc(px + (dx / fl) * rad * 0.42, py - (dy / fl) * rad * 0.42, rad * 0.34, 0, 7);
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.fill();
+
+  if (label) {
+    ctx.fillStyle = opts.labelColor || '#10233a';
+    ctx.font = '700 ' + Math.max(6, Math.round(rad * 0.95)) + 'px ' + FONT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, px, py + 0.5);
+  }
+
+  if (opts.ring) {
+    ctx.beginPath();
+    ctx.arc(px, py, rad + 4, 0, 7);
+    ctx.strokeStyle = 'rgba(255,214,10,0.9)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+}
+
+function drawBadge(x, y, text) {
+  const pr = project(x, y);
+  const px = pr.x;
+  const py = pr.y - clamp(0.72 * pr.s, 4, 30) - 14;
+  ctx.font = '700 12px ' + FONT;
+  roundRect(px - 9, py - 8, 18, 16, 5);
+  ctx.fillStyle = 'rgba(255,214,10,0.92)';
+  ctx.fill();
+  ctx.fillStyle = '#1a1a1a';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, px, py + 1);
+}
+
+function drawPlayers(p, R) {
+  for (const o of p.ol) drawPlayer(o.x, o.y, 0, 1, '#e8ecef', '#33415c', null, {});
+  drawPlayer(p.rb.x, p.rb.y, 0, 1, '#e8ecef', '#33415c', null, {});
+  const qb = R ? R.qb : p.qb;
+  drawPlayer(qb.x, qb.y, 0, 1, '#e8ecef', '#33415c', '7', { ring: true });
+
+  p.recs.forEach((r, i) => {
+    const s = R ? R.recs[i] : r;
+    const carrying = !R && G.state === 'YAC' && p.carrier === r;
+    drawPlayer(s.x, s.y, R ? s.dirX : r.dirX, R ? s.dirY : r.dirY, '#e8ecef', '#33415c', String(r.num), { ring: carrying });
+    if (!p.ball && (G.state === 'PRE' || G.state === 'LIVE')) drawBadge(r.x, r.y, String(i + 1));
+  });
+  if (!R && G.state === 'YAC' && p.carrier) {
+    const pr = project(p.carrier.x, p.carrier.y);
+    ctx.beginPath();
+    ctx.arc(pr.x + 6, pr.y - 4, 3, 0, 7);
+    ctx.fillStyle = '#f7f2e7';
+    ctx.fill();
+    ctx.strokeStyle = '#7a4a1f';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  p.defs.forEach((d, i) => {
+    const s = R ? R.defs[i] : d;
+    const vx = R ? s.vx : d.vx, vy = R ? s.vy : d.vy;
+    const fl = Math.hypot(vx, vy) || 1;
+    drawPlayer(s.x, s.y, vx / fl, vy / fl, '#a3243b', '#3d0d16', null, {});
+  });
+}
+
+function drawBall(b) {
+  const pr = project(b.x, b.y);
+  const px = pr.x, py = pr.y - (b.h || 0) * pr.s;
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(pr.x, pr.y + 2, 4, 2, 0, 0, 7);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(px, py, 4.5, 0, 7);
+  ctx.fillStyle = '#f7f2e7';
+  ctx.fill();
+  ctx.strokeStyle = '#7a4a1f';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+function drawDownBar() {
+  if (!G.play || G.state === 'RESULT') return;
+  const txt = shortDown(G.drive);
+  const pos = fieldPosLabel(G.drive.yardline);
+  ctx.font = '800 24px ' + FONT;
+  const w1 = ctx.measureText(txt).width;
+  ctx.font = '700 18px ' + FONT;
+  const w2 = ctx.measureText(pos).width;
+  const h = 46;
+  const w = w1 + w2 + 92;
+  const x = (W - w) / 2, y = H - 100;
+
+  roundRect(x, y, w, h, 10);
+  ctx.fillStyle = 'rgba(8,14,12,0.88)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  roundRect(x + 8, y + 8, 6, h - 16, 3);
+  ctx.fillStyle = G.drive.down === 4 ? '#ff5d5d' : '#ffd60a';
+  ctx.fill();
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = '800 24px ' + FONT;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(txt, x + 26, y + h / 2 + 1);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fillRect(x + 26 + w1 + 18, y + 10, 1, h - 20);
+
+  ctx.font = '700 18px ' + FONT;
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.fillText(pos, x + 26 + w1 + 34, y + h / 2 + 1);
+}
+
+function drawHUD() {
+  const grad = ctx.createLinearGradient(0, 0, 0, 80);
+  grad.addColorStop(0, 'rgba(0,0,0,0.55)');
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, 80);
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '600 13px ' + FONT;
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('SNAP ' + (G.plays + 1), 20, 28);
+
+  ctx.font = '700 15px ' + FONT;
+  ctx.fillStyle = G.plays ? '#ffd60a' : 'rgba(255,255,255,0.35)';
+  ctx.fillText('RATING ' + (G.plays ? rating().toFixed(1) : '--'), 92, 28);
+
+  if (G.play && G.state === 'PRE') {
+    ctx.textAlign = 'right';
+    ctx.font = '600 13px ' + FONT;
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.fillText(G.play.formation.toUpperCase() + '  -  ' + G.play.concept.name.toUpperCase(), W - 20, 28);
+  }
+
+  if (G.state === 'LIVE') {
+    const pr = pressureLevel(G.play);
+    const lvl = clamp(1 - pr / 8, 0, 1);
+    const bw = 160, bh = 8, bx = 20, by = H - 46;
+    roundRect(bx, by, bw, bh, 4);
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    ctx.fill();
+    roundRect(bx, by, Math.max(4, bw * lvl), bh, 4);
+    ctx.fillStyle = lvl > 0.65 ? '#ff4d4d' : lvl > 0.35 ? '#ffb020' : '#59d98c';
+    ctx.fill();
+    ctx.font = '600 10px ' + FONT;
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillText('PRESSURE', bx, by - 6);
+  }
+
+  drawDownBar();
+
+  const hint = G.state === 'PRE' ? 'SPACE snap  -  M motion  -  click = touch  -  hold = bullet  -  right click = lob'
+    : G.state === 'LIVE' ? 'WASD move  -  click = touch  -  hold = bullet  -  right click = lob  -  sideline = away'
+    : G.state === 'YAC' ? 'AFTER THE CATCH  -  auto-simulated'
+    : G.state === 'RESULT' ? 'SPACE for next snap  -  R redo this down'
+    : '';
+  if (hint) {
+    ctx.textAlign = 'center';
+    ctx.font = '600 12px ' + FONT;
+    const tw = ctx.measureText(hint).width;
+    roundRect(W / 2 - tw / 2 - 12, H - 34, tw + 24, 22, 11);
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillText(hint, W / 2, H - 19);
+  }
+}
+
+function drawCard() {
+  const res = G.play.result;
+  const w = Math.min(600, W - 32), h = 212;
+  const x = (W - w) / 2, y = H - h - 60;
+  roundRect(x, y, w, h, 16);
+  ctx.fillStyle = 'rgba(10,16,13,0.9)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '600 11px ' + FONT;
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.fillText(res.coverage.toUpperCase() + (res.disguised ? '  -  DISGUISED SHELL' : ''), x + 24, y + 30);
+
+  ctx.font = '800 24px ' + FONT;
+  ctx.fillStyle = res.kind === 'catch'
+    ? (res.converted || res.pre.down < 3 ? '#59d98c' : '#ffd60a')
+    : res.kind === 'incomplete' || res.kind === 'throwaway' ? '#ffd60a' : '#ff5d5d';
+  ctx.fillText(res.title, x + 24, y + 60);
+
+  ctx.font = '500 14px ' + FONT;
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  const contestTxt = res.contest >= 2 ? '  -  ' + res.contest + ' defenders nearby' : '';
+  const line = res.kind === 'catch'
+    ? Math.round(res.catchY) + ' + ' + Math.round(res.yac) + ' YAC = ' + res.yards.toFixed(0) + ' yd  -  open by ' + res.open.toFixed(1) + contestTxt
+    : res.kind === 'sack' || res.kind === 'throwaway'
+    ? res.detail
+    : res.detail + '  -  open by ' + res.open.toFixed(1) + ' yd' + contestTxt;
+  ctx.fillText(line, x + 24, y + 86);
+
+  ctx.font = '500 12px ' + FONT;
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.fillText(shortDown(res.pre) + '  \u2192  ' + (res.td ? 'TOUCHDOWN' : shortDown(res.post)), x + 24, y + 110);
+  ctx.fillText((res.kind === 'sack' ? 'Sacked at ' : res.kind === 'throwaway' ? 'Thrown away at ' : 'Thrown at ') + res.tRelease.toFixed(1) + 's', x + 24, y + 132);
+  ctx.fillText('Rating ' + rating().toFixed(1) + '  -  ' + G.plays + ' snaps', x + 24, y + 154);
+
+  if (res.read) {
+    const rd = res.read;
+    ctx.font = '700 12px ' + FONT;
+    ctx.fillStyle = rd.score >= 70 ? '#59d98c' : rd.score >= 45 ? '#ffd60a' : '#ff5d5d';
+    const typeTxt = rd.typeOk === 'good' ? 'good ball' : rd.typeOk === 'ok' ? 'ball ok' : 'wrong ball';
+    const timeTxt = rd.timing === 'good' ? 'on time' : rd.timing === 'ok' ? 'a tick off' : rd.timing;
+    const targetTxt = (rd.rank === 1 ? 'best target' : 'best was #' + (rd.best + 1)) + ' (' + rd.bestOpen + ')' + (rd.bestOpen < 1.5 ? ' - all covered' : '');
+    ctx.fillText('READ ' + rd.score + '  -  ' + targetTxt + '  -  ' + typeTxt + '  -  ' + timeTxt, x + 24, y + 178);
+  }
+
+  ctx.textAlign = 'right';
+  ctx.font = '800 46px ' + FONT;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(String(Math.round(res.grade)), x + w - 80, y + 66);
+  ctx.font = '600 13px ' + FONT;
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.fillText('/ 200', x + w - 24, y + 66);
+}
+
+function drawHold() {
+  if (!hold.active || G.state !== 'LIVE') return;
+  const r = G.play.recs[hold.idx];
+  if (!r) return;
+  const pr = project(r.x, r.y);
+  const rad = clamp(0.72 * pr.s, 4, 30) + 8;
+  const k = Math.min(1, (performance.now() - hold.t0) / CHARGE_MS);
+  ctx.beginPath();
+  ctx.arc(pr.x, pr.y, rad, -Math.PI / 2, -Math.PI / 2 + Math.max(0.02, k) * Math.PI * 2);
+  ctx.strokeStyle = k >= 1 ? 'rgba(255,90,90,0.95)' : 'rgba(255,214,10,0.9)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+}
+
+function drawReadFeedback(p) {
+  const br = p.bestRead;
+  const activeBest = !!(replaySnap && br && replaySnap === br.snap);
+  const activeThrow = !!(replaySnap && !activeBest);
+
+  let bp = null;
+  if (br) {
+    const best = p.recs[br.idx];
+    if (best) {
+      // the route you should have taken
+      ctx.setLineDash([6, 6]);
+      ctx.strokeStyle = 'rgba(89,217,140,0.75)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      const s0 = project(best.startX, 0);
+      ctx.moveTo(s0.x, s0.y);
+      for (const w of best.wps) {
+        const pr = project(w.x, w.y);
+        ctx.lineTo(pr.x, pr.y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    bp = project(br.recPos.x, br.recPos.y);
+    const sp = project(br.spot.x, br.spot.y);
+
+    // where the ball should go
+    ctx.setLineDash([3, 4]);
+    ctx.strokeStyle = 'rgba(89,217,140,0.5)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(bp.x, bp.y);
+    ctx.lineTo(sp.x, sp.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, 4, 0, 7);
+    ctx.fillStyle = 'rgba(89,217,140,0.8)';
+    ctx.fill();
+
+    const viable = br.open >= 2.2;
+    ctx.beginPath();
+    ctx.arc(bp.x, bp.y, activeBest ? 14 : 10, 0, 7);
+    ctx.strokeStyle = viable
+      ? (activeBest ? 'rgba(89,217,140,0.95)' : 'rgba(89,217,140,0.5)')
+      : 'rgba(255,214,10,0.8)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.font = '700 12px ' + FONT;
+    const tag = 'BEST #' + (br.idx + 1) + ' - open ' + br.open + ' @ ' + br.t.toFixed(1) + 's';
+    const tw = ctx.measureText(tag).width;
+    roundRect(bp.x - tw / 2 - 8, bp.y - 34, tw + 16, 18, 6);
+    ctx.fillStyle = viable ? 'rgba(89,217,140,0.95)' : 'rgba(255,214,10,0.95)';
+    ctx.fill();
+    ctx.fillStyle = '#06210f';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tag, bp.x, bp.y - 25);
+  }
+
+  // where the ball actually went
+  let tp = null;
+  if (p.ball) {
+    tp = project(p.ball.landing.x, p.ball.landing.y);
+    ctx.strokeStyle = activeThrow ? 'rgba(255,93,93,0.95)' : 'rgba(255,93,93,0.6)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(tp.x, tp.y, activeThrow ? 12 : 8, 0, 7);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(tp.x - 4.5, tp.y - 4.5);
+    ctx.lineTo(tp.x + 4.5, tp.y + 4.5);
+    ctx.moveTo(tp.x + 4.5, tp.y - 4.5);
+    ctx.lineTo(tp.x - 4.5, tp.y + 4.5);
+    ctx.stroke();
+  }
+
+  if (replaySnap) {
+    const anchor = activeBest ? bp : tp;
+    if (anchor) {
+      ctx.font = '600 11px ' + FONT;
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.textAlign = 'center';
+      ctx.fillText((activeBest ? 'window at ' : 'as it was at ') + replaySnap.t.toFixed(1) + 's', anchor.x, anchor.y + 32);
+    }
+  }
+}
+
+function draw() {
+  drawField();
+  if (G.play) {
+    drawRoutes(G.play);
+    drawPlayers(G.play, replaySnap);
+    drawHold();
+    if (G.play.ball && G.state !== 'YAC' && !replaySnap) drawBall(G.play.ball);
+    if (G.state === 'RESULT' && G.play.result) drawReadFeedback(G.play);
+  }
+  drawHUD();
+  if (G.state === 'RESULT' && G.play && G.play.result) drawCard();
+}
+
+// ================= loop =================
+let lastTs = 0;
+function tick(ts) {
+  requestAnimationFrame(tick);
+  if (!lastTs) lastTs = ts;
+  const dt = Math.min(0.05, (ts - lastTs) / 1000);
+  lastTs = ts;
+  if (hold.active && performance.now() - hold.t0 >= CHARGE_MS) {
+    hold.active = false;
+    if (G.state === 'LIVE') throwBall('bullet', hold.idx);
+  }
+  if (G.play && G.state === 'PRE' && G.play.motion) updateMotion(dt);
+  if (G.play && (G.state === 'LIVE' || G.state === 'FLIGHT' || G.state === 'YAC')) {
+    updatePlay(dt);
+    recordSnapshot();
+  }
+  draw();
+}
+
+window.addEventListener('resize', resize);
+resize();
+newPlay();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
