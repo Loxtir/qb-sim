@@ -6,11 +6,35 @@
 <title>Pocket IQ - endless QB reads</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0f0d; }
-  canvas { display: block; cursor: crosshair; }
+  canvas { display: block; cursor: crosshair; touch-action: none; }
+  #controls {
+    position: fixed; left: 0; right: 0; bottom: 10px;
+    display: none; justify-content: center; gap: 10px;
+    pointer-events: none; z-index: 5;
+  }
+  #controls button {
+    pointer-events: auto;
+    min-width: 92px; height: 44px; padding: 0 14px;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 10px;
+    background: rgba(8,14,12,0.85);
+    color: #fff;
+    font: 700 14px 'Segoe UI', system-ui, sans-serif;
+    letter-spacing: 0.04em;
+    touch-action: manipulation;
+    user-select: none; -webkit-user-select: none;
+  }
+  #controls button:active { background: rgba(89,217,140,0.3); }
+  #controls button.hidden { display: none; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
+<div id="controls">
+  <button id="btnMotion">MOTION</button>
+  <button id="btnSnap">SNAP</button>
+  <button id="btnRedo">REDO</button>
+</div>
 <script>
 'use strict';
 
@@ -221,6 +245,7 @@ function makeRec(spec, routeName, idx, yardline) {
   const k = maxVer > limit ? limit / maxVer : 1;
   return {
     idx, num: spec.num, startX: spec.x, x: spec.x, y: 0, route: routeName,
+    backLine: yardline + 8.5,
     wps: r.wps.map(([lat, ver]) => ({ x: clamp(spec.x + lat * towardMiddle, 1.5, 51.8), y: ver * k })),
     wp: 0, cont: k < 1 ? false : !!r.cont, dirX: 0, dirY: 1, vx: 0, vy: 0,
     speed: rand(9.0, 9.5), tracking: false, trackingPoint: null,
@@ -453,7 +478,8 @@ function evalWinning(p) {
 // ================= pre-snap motion =================
 function startMotion() {
   const p = G.play;
-  if (!p || G.state !== 'PRE' || p.motion) return;
+  if (!p || G.state !== 'PRE' || p.motion || p.motionUsed) return;
+  p.motionUsed = true;
   const r = [...p.recs].sort((a, b) => Math.abs(a.x - CX) - Math.abs(b.x - CX))[0];
   const toX = clamp(r.x < CX ? r.x + 16 : r.x - 16, 4, 49.3);
   p.motion = { rec: r, fromX: r.x, toX, t: 0, dur: 1.1 };
@@ -488,7 +514,8 @@ function clonePlay(p) {
     rb: { x: p.rb.x, y: p.rb.y },
     ol: p.ol.map(o => ({ x: o.x, y: o.y })),
     recs: p.recs.map(r => ({
-      idx: r.idx, num: r.num, startX: r.startX, x: r.x, y: r.y,
+      idx: r.idx, num: r.num, startX: r.startX, x: r.x, y: r.y, route: r.route,
+      backLine: r.backLine,
       wps: r.wps.map(w => ({ x: w.x, y: w.y })),
       wp: r.wp, cont: r.cont, dirX: r.dirX, dirY: r.dirY, speed: r.speed,
     })),
@@ -537,6 +564,7 @@ function restorePlay(s) {
   G.state = 'PRE';
   camY = 0;
   replaySnap = null;
+  lastUiState = '';
 }
 
 // ================= simulation =================
@@ -581,7 +609,7 @@ function futureRecPos(r, t) {
     }
     dx /= dd; dy /= dd;
     x = clamp(x + dx * step, 1, 52.3);
-    y += dy * step;
+    y = Math.min(y + dy * step, r.backLine);
     dirX = dx; dirY = dy;
     rem = 0;
   }
@@ -687,7 +715,7 @@ function updateRec(r, dt) {
   dx /= dd; dy /= dd;
   r.dirX = dx; r.dirY = dy;
   r.x = clamp(r.x + dx * r.speed * dt, 1, 52.3);
-  r.y += dy * r.speed * dt;
+  r.y = Math.min(r.y + dy * r.speed * dt, r.backLine);
   r.vx = dx * r.speed; r.vy = dy * r.speed;
 }
 
@@ -729,13 +757,15 @@ function updateDef(d, dt, p) {
       let threat = null, danger = 0;
       for (const r of p.recs) {
         const lat = Math.abs(r.x - a.lm.x);
-        if (lat > 23 || r.y < 6) continue;
+        if (lat > 24 || r.y < 6) continue;
         let near = 8;
         for (const o of p.defs) {
           if (o === d || o.assignment.type === 'rush') continue;
           near = Math.min(near, Math.hypot(o.x - r.x, o.y - r.y));
         }
-        const dv = r.y * 0.8 + near * 1.5 + r.dirY * 2 - lat * 0.25;
+        // a vertical runner keeps getting deeper: project where he'll be
+        const futureY = r.y + Math.max(0, r.dirY) * 12;
+        const dv = futureY * 0.9 + near * 0.9 - lat * 0.2;
         if (dv > danger) { danger = dv; threat = r; }
       }
       if (threat) {
@@ -1029,7 +1059,7 @@ function throwBall(type, idx) {
   const eAcross = randn() * err * 0.35;
   const landing = {
     x: clamp(leadX + pdx * eAlong - pdy * eAcross, 0.8, 52.5),
-    y: leadY + pdy * eAlong + pdx * eAcross,
+    y: Math.min(leadY + pdy * eAlong + pdx * eAcross, r.backLine),
   };
 
   p.ball = {
@@ -1268,6 +1298,38 @@ window.addEventListener('pointerup', () => {
   const held = performance.now() - hold.t0;
   throwBall(held < CHARGE_MS ? 'touch' : 'bullet', hold.idx);
 });
+
+// ================= touch controls =================
+let mobileControls = (window.matchMedia && matchMedia('(pointer: coarse)').matches) || 'ontouchstart' in window;
+let lastUiState = '';
+
+const btnMotion = document.getElementById('btnMotion');
+const btnSnap = document.getElementById('btnSnap');
+const btnRedo = document.getElementById('btnRedo');
+
+function wireButton(btn, fn) {
+  btn.addEventListener('click', () => { fn(); btn.blur(); });
+}
+wireButton(btnMotion, () => { if (G.state === 'PRE') startMotion(); });
+wireButton(btnSnap, () => {
+  if (G.state === 'PRE') snap();
+  else if (G.state === 'RESULT') newPlay();
+});
+wireButton(btnRedo, () => {
+  if (G.state === 'RESULT' && G.play && G.play.initial) restorePlay(G.play.initial);
+});
+
+function updateControls() {
+  if (!mobileControls) return;
+  const key = [G.state, G.play && G.play.motion ? 1 : 0, G.play && G.play.motionUsed ? 1 : 0, G.play && G.play.initial ? 1 : 0].join('|');
+  if (key === lastUiState) return;
+  lastUiState = key;
+  const show = (el, on) => el.classList.toggle('hidden', !on);
+  show(btnMotion, G.state === 'PRE' && !(G.play && (G.play.motion || G.play.motionUsed)));
+  show(btnSnap, G.state === 'PRE' || G.state === 'RESULT');
+  show(btnRedo, G.state === 'RESULT' && !!(G.play && G.play.initial));
+  btnSnap.textContent = G.state === 'RESULT' ? 'NEXT' : 'SNAP';
+}
 
 // ================= drawing =================
 const FIELD_END = 104;
@@ -1545,7 +1607,7 @@ function drawDownBar() {
   const w2 = ctx.measureText(pos).width;
   const h = 46;
   const w = w1 + w2 + 92;
-  const x = (W - w) / 2, y = H - 100;
+  const x = (W - w) / 2, y = H - (mobileControls ? 150 : 100);
 
   roundRect(x, y, w, h, 10);
   ctx.fillStyle = 'rgba(8,14,12,0.88)';
@@ -1612,13 +1674,14 @@ function drawHUD() {
   }
 
   drawDownBar();
+  updateControls();
 
   const hint = G.state === 'PRE' ? 'SPACE snap  -  M motion  -  click = touch  -  hold = bullet  -  right click = lob'
     : G.state === 'LIVE' ? 'WASD move  -  click = touch  -  hold = bullet  -  right click = lob  -  sideline = away'
     : G.state === 'YAC' ? 'AFTER THE CATCH  -  auto-simulated'
     : G.state === 'RESULT' ? 'SPACE for next snap  -  R redo this down'
     : '';
-  if (hint) {
+  if (hint && !mobileControls) {
     ctx.textAlign = 'center';
     ctx.font = '600 12px ' + FONT;
     const tw = ctx.measureText(hint).width;
@@ -1825,6 +1888,7 @@ function tick(ts) {
 
 window.addEventListener('resize', resize);
 resize();
+if (mobileControls) document.getElementById('controls').style.display = 'flex';
 newPlay();
 requestAnimationFrame(tick);
 </script>
