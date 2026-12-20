@@ -1040,8 +1040,12 @@ function resolveThrow() {
   if (L.x < 0.4 || L.x > 52.9) { finish('incomplete', { open: b.openAtThrow, oob: true }); return; }
 
   const recDist = Math.hypot(r.x - L.x, r.y - L.y);
+  let dirX = L.x - b.x0, dirY = L.y - b.y0;
+  const dl = Math.hypot(dirX, dirY) || 1;
+  dirX /= dl; dirY /= dl;
 
   const open = openTo(p, r);
+  let openEff = 1e9;
   let contest = 0;
   let intP = 0;
   let nd = 1e9;
@@ -1049,14 +1053,24 @@ function resolveThrow() {
     if (d.assignment.type === 'rush') continue; // rushers are not covering anyone
     const db = Math.hypot(d.x - L.x, d.y - L.y);
     const dr = Math.hypot(d.x - r.x, d.y - r.y);
+    // relative to the ball's path: negative = between the qb and the receiver
+    const rel = (d.x - r.x) * dirX + (d.y - r.y) * dirY;
     nd = Math.min(nd, db);
     if (dr < 2.6) contest++;
-    if (db < 1.6 && db < recDist + 0.3) intP += (1 - db / 1.6) * 0.25;
+    let eff = dr;
+    if (b.type === 'bullet') eff += rel > 0 ? 0.3 : -0.4;
+    else eff += rel < 0 ? 1.0 : -0.5; // trailing a lob can't get over the top
+    openEff = Math.min(openEff, Math.max(0, eff));
+    if (db < 1.6 && db < recDist + 0.3) {
+      let c = (1 - db / 1.6) * 0.25;
+      if (b.type !== 'bullet' && rel < 0) c *= 0.5;
+      intP += c;
+    }
   }
   intP = Math.min(0.55, intP);
 
   const acc = clamp(1 - recDist / 8, 0.2, 1);
-  const openP = clamp(0.1 + open * 0.29, 0.1, 0.98) * Math.pow(0.72, Math.max(0, contest - 1));
+  const openP = clamp(0.1 + openEff * 0.29, 0.1, 0.98) * Math.pow(0.72, Math.max(0, contest - 1));
   const catchP = openP * acc;
 
   const roll = Math.random();
