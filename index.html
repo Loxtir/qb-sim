@@ -217,7 +217,7 @@ function makeRec(spec, routeName, idx, yardline) {
   const towardMiddle = spec.x < CX ? 1 : -1;
   const r = ROUTES[routeName];
   const maxVer = Math.max(...r.wps.map(w => w[1]));
-  const limit = Math.max(3, yardline - 1);
+  const limit = Math.max(3, yardline + 9); // can run into the end zone, not past the back line
   const k = maxVer > limit ? limit / maxVer : 1;
   return {
     idx, num: spec.num, startX: spec.x, x: spec.x, y: 0, route: routeName,
@@ -243,7 +243,7 @@ function applyCoverage(cov, recs, defs, yardline) {
   const sd = {};
   defs.forEach(d => sd[d.tag] = d);
   const rs = [...recs].sort((a, b) => a.x - b.x);
-  const maxY = Math.max(2, yardline - 1);
+  const maxY = Math.max(2, yardline + 9); // back of the end zone, not the goal line
 
   const man = (tag, rec, lev, press) => {
     const d = sd[tag];
@@ -724,7 +724,25 @@ function updateDef(d, dt, p) {
     }
   } else if (a.type === 'zone') {
     tx = a.lm.x; ty = a.lm.y;
-    if (p.time > 0.7) {
+    if (a.lm.y >= 14) {
+      // center fielder: go over the top of the most dangerous vertical, not just the deepest
+      let threat = null, danger = 0;
+      for (const r of p.recs) {
+        const lat = Math.abs(r.x - a.lm.x);
+        if (lat > 23 || r.y < 6) continue;
+        let near = 8;
+        for (const o of p.defs) {
+          if (o === d || o.assignment.type === 'rush') continue;
+          near = Math.min(near, Math.hypot(o.x - r.x, o.y - r.y));
+        }
+        const dv = r.y * 0.8 + near * 1.5 + r.dirY * 2 - lat * 0.25;
+        if (dv > danger) { danger = dv; threat = r; }
+      }
+      if (threat) {
+        tx = lerp(a.lm.x, threat.x, 0.55);
+        ty = Math.max(a.lm.y, threat.y + 3);
+      }
+    } else if (p.time > 0.7) {
       let best = null, bd = 8.5;
       for (const r of p.recs) {
         const dd = Math.hypot(r.x - d.x, r.y - d.y);
